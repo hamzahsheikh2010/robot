@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot Brain</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
+  #face { font-size: 64px; text-align: center; margin: 8px 0; }
+  input { font-size: 16px; padding: 10px; width: 100%; box-sizing: border-box; border-radius: 8px;
+          border: 1px solid #444; background: #222; color: #eee; }
+  button { font-size: 20px; padding: 14px; margin-top: 10px; width: 100%; border: 0; border-radius: 12px;
+           background: #2b6cdf; color: #fff; }
+  #log { white-space: pre-wrap; font-size: 15px; margin-top: 14px; max-height: 55vh; overflow: auto; }
+</style>
+</head>
+<body>
+<div id="face">( o_o )</div>
+<input id="key" type="password" placeholder="Paste your Claude or Gemini API key (stays on this phone)">
+<button id="connect">1. Connect Arduino</button>
+<button id="listen">2. Start listening</button>
+<div id="log"></div>
+
+<script>
+// ---------------- Settings ----------------
+// Paste EITHER key: a Claude key (starts with "sk-ant-") or a free Gemini key (starts with "AIza").
+const CLAUDE_MODEL = "claude-haiku-5-5";                  // fast; "claude-sonnet-5-5" is smarter but slower
+const GEMINI_MODEL = "gemini-flash-latest";               // free tier; "gemini-flash-lite-latest" is faster
+const WAKE  = /\b(hey|hi|ok|okay)[ ,]*robot\b/i;          // what wakes the robot up
+const MOVE_CODE = { forward: "F", back: "B", left: "L", right: "R", stop: "S" };
+
+const SYSTEM = `You are the mind of a small, friendly two-wheeled robot car. People talk to you by voice and your reply is spoken aloud.
+Reply ONLY with JSON, nothing else:
+{"say": "<one or two short spoken sentences>", "moves": [{"move": "forward|back|left|right|stop", "ms": <100-5000>}]}
+"moves" is what the car should do, in order. Use [] when the person isn't asking you to move.
+Timing guide: forward 1000 ms is a small step; left/right spin on the spot, about 600 ms is a quarter turn.
+Work out what the person means even if they say it loosely ("come here", "spin around", "do a little dance").
+You have a warm, playful personality and can talk about how you feel as a robot.`;
+
+// ---------------- Helpers ----------------
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const log = t => { $("log").textContent = t + "\n" + $("log").textContent; };
+const face = f => { $("face").textContent = f; };
+
+try { $("key").value = localStorage.getItem("claudeKey") || ""; } catch (e) {}
+$("key").onchange = () => { try { localStorage.setItem("claudeKey", $("key").value.trim()); } catch (e) {} };
+
+let writeLine = async line => log("(Arduino not connected) would send " + line);
+
+// ---------------- Arduino connection ----------------
+$("connect").onclick = async () => {
+  try {
+    const useUsb = /Android/i.test(navigator.userAgent) || !("serial" in navigator);
+    writeLine = useUsb ? await connectUsb() : await connectSerial();
+    log("Arduino connected");
+  } catch (e) {
+    log("Connect failed: " + e.message);
+  }
+};
+
+// Computers (Chrome on Windows/Mac/Linux): Web Serial
+async function connectSerial() {
+  const port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 9600 });
+  const writer = port.writable.getWriter();
+  await sleep(2000);                                     // the Uno restarts when the port opens
+  return line => writer.write(new TextEncoder().encode(line + "\n"));
+}
+
+// Android phones: WebUSB (works with original Unos and CH340 clones)
+async function connectUsb() {
+  const dev = await navigator.usb.requestDevice({ filters: [] });
+  await dev.open();
+  if (!dev.configuration) await dev.selectConfiguration(1);
+  const ifaces = dev.configuration.interfaces;
+  const isCh340 = dev.vendorId === 0x1a86;
+  const dataIf = ifaces.find(i => i.alternates[0].interfaceClass === (isCh340 ? 0xff : 0x0a));
+  if (!dataIf) throw new Error("This board's USB chip isn't supported");
+  await dev.claimInterface(dataIf.interfaceNumber);
+  await (isCh340 ? setupCh340(dev) : setupCdc(dev, ifaces));
+  const epOut = dataIf.alternates[0].endpoints.find(e => e.direction === "out").endpointNumber;
+  await sleep(2000);                                     // the Uno restarts when the port opens
+  return line => dev.transferOut(epOut, new TextEncoder().encode(line + "\n"));
+}
+
+// Original Arduino Uno (ATmega16U2 chip): standard USB serial (CDC)
+async function setupCdc(dev, ifaces) {
+  const ctrlIf = ifaces.find(i => i.alternates[0].interfaceClass === 0x02);
+  const index = ctrlIf ? ctrlIf.interfaceNumber : 0;
+  try { await dev.claimInterface(index); } catch (e) {}
+  const lineCoding = new Uint8Array([0x80, 0x25, 0, 0, 0, 0, 8]);   // 9600 baud, 8N1
+  await dev.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x20, value: 0, index }, lineCoding);
+  await dev.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x22, value: 1, index });
+}
+
+// Clone boards (CH340 chip): vendor setup sequence for 9600 baud, 8N1
+async function setupCh340(dev) {
+  const out = (request, value, index) =>
+    dev.controlTransferOut({ requestType: "vendor", recipient: "device", request, value, index });
+  const inn = (request, value, index) =>
+    dev.controlTransferIn({ requestType: "vendor", recipient: "device", request, value, index }, 2);
+  await inn(0x5f, 0, 0);
+  await out(0xa1, 0, 0);
+  await out(0x9a, 0x1312, 0xb202);
+  await out(0x9a, 0x0f2c, 0x0013);
+  await inn(0x95, 0x2518, 0);
+  await out(0x9a, 0x2518, 0x0050);
+  await inn(0x95, 0x0706, 0);
+  await out(0xa1, 0x501f, 0xd90a);
+  await out(0x9a, 0x1312, 0xb202);
+  await out(0x9a, 0x0f2c, 0x0013);
+  await out(0xa4, 0xff9f, 0);                            // DTR + RTS on
+}
+
+// ---------------- Voice in and out ----------------
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const rec = new Recognition();
+rec.lang = "en-US";
+rec.continuous = true;
+rec.interimResults = false;
+let listening = false, busy = false;
+
+rec.onresult = e => {
+  const text = e.results[e.results.length - 1][0].transcript.trim();
+  log("Heard: " + text);
+  const wake = text.match(WAKE);
+  wake && !busy && think(text.slice(wake.index + wake[0].length).trim() || "hello");
+};
+rec.onend = () => listening && !busy && setTimeout(startListening, 250);   // keep listening
+rec.onerror = e => log("Mic: " + e.error);
+
+function startListening() {
+  listening = true;
+  face("( o_o )");
+  try { rec.start(); } catch (e) {}
+}
+
+function speak(text) {
+  return new Promise(done => {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-US";
+    u.onend = u.onerror = done;
+    speechSynthesis.speak(u);
+  });
+}
+
+$("listen").onclick = async () => {
+  await speak("I'm awake. Say hey robot, then talk to me.");
+  startListening();
+};
+
+// ---------------- The AI brain (Claude) ----------------
+const history = [];
+
+async function think(text) {
+  busy = true;
+  rec.abort();                                           // don't hear ourselves while talking
+  face("( -_- ) ...");
+  try {
+    while (history.length > 10) history.splice(0, 2);    // keep the last few exchanges
+    history.push({ role: "user", content: text });
+    const key = $("key").value.trim();
+    const brain = key.startsWith("AIza") ? askGemini : askClaude;   // pick the AI from the key
+    const raw = await brain(key);
+    history.push({ role: "assistant", content: raw });
+    const reply = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+    log("Robot: " + reply.say + "  " + JSON.stringify(reply.moves || []));
+    face("( ^_^ )");
+    await Promise.all([speak(reply.say), drive(reply.moves || [])]);
+  } catch (e) {
+    history.length % 2 && history.pop();                 // drop the unanswered question
+    log("Error: " + e.message);
+    await speak("Sorry, my brain glitched.");
+  }
+  busy = false;
+  startListening();
+}
+
+// Claude (paid API, key from platform.claude.com)
+async function askClaude(key) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": key,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true"
+    },
+    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 300, system: SYSTEM, messages: history })
+  });
+  const data = await res.json();
+  const raw = data.content?.[0]?.text ?? "";
+  if (!raw) throw new Error(data.error?.message || "empty reply");
+  return raw;
+}
+
+// Gemini (free tier, key from aistudio.google.com)
+async function askGemini(key) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM }] },
+      contents: history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+      generationConfig: { responseMimeType: "application/json" }
+    })
+  });
+  const data = await res.json();
+  const raw = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+  if (!raw) throw new Error(data.error?.message || "empty reply");
+  return raw;
+}
+
+async function drive(moves) {
+  for (const m of moves) {
+    const ms = Math.min(Math.max(m.ms || 1000, 100), 5000);
+    await writeLine(MOVE_CODE[m.move] + ms);
+    await sleep(ms + 100);
+  }
+}
+</script>
+</body>
+</html>
