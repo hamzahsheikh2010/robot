@@ -23,9 +23,9 @@
 
 <script>
 // ---------------- Settings ----------------
-// Paste EITHER key: a Claude key (starts with "sk-ant-") or a free Gemini key (starts with "AIza").
+// Paste EITHER key: a Claude key (starts with "sk-ant-") or a free Gemini key (starts with "AQ." or "AIza").
 const CLAUDE_MODEL = "claude-haiku-5-5";                  // fast; "claude-sonnet-5-5" is smarter but slower
-const GEMINI_MODEL = "gemini-flash-latest";               // free tier; "gemini-flash-lite-latest" is faster
+const GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"];  // tried in order
 const WAKE  = /\b(hey|hi|ok|okay)[ ,]*robot\b/i;          // what wakes the robot up
 const MOVE_CODE = { forward: "F", back: "B", left: "L", right: "R", stop: "S" };
 
@@ -44,7 +44,7 @@ const log = t => { $("log").textContent = t + "\n" + $("log").textContent; };
 const face = f => { $("face").textContent = f; };
 
 try { $("key").value = localStorage.getItem("claudeKey") || ""; } catch (e) {}
-$("key").onchange = () => { try { localStorage.setItem("claudeKey", $("key").value.trim()); } catch (e) {} };
+$("key").oninput = () => { try { localStorage.setItem("claudeKey", $("key").value.trim()); } catch (e) {} };
 
 let writeLine = async line => log("(Arduino not connected) would send " + line);
 
@@ -161,7 +161,8 @@ async function think(text) {
     while (history.length > 10) history.splice(0, 2);    // keep the last few exchanges
     history.push({ role: "user", content: text });
     const key = $("key").value.trim();
-    const brain = key.startsWith("AIza") ? askGemini : askClaude;   // pick the AI from the key
+    if (!key) throw new Error("No API key. Paste your key in the box at the top.");
+    const brain = key.startsWith("sk-ant-") ? askClaude : askGemini;   // Claude keys start "sk-ant-", anything else is Gemini
     const raw = await brain(key);
     history.push({ role: "assistant", content: raw });
     const reply = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
@@ -171,7 +172,7 @@ async function think(text) {
   } catch (e) {
     history.length % 2 && history.pop();                 // drop the unanswered question
     log("Error: " + e.message);
-    await speak("Sorry, my brain glitched.");
+    await speak("Sorry, something went wrong. " + e.message.slice(0, 120));
   }
   busy = false;
   startListening();
@@ -191,26 +192,35 @@ async function askClaude(key) {
   });
   const data = await res.json();
   const raw = data.content?.[0]?.text ?? "";
-  if (!raw) throw new Error(data.error?.message || "empty reply");
+  if (!raw) throw new Error(`Claude (error ${res.status}): ${data.error?.message || "empty reply"}`);
   return raw;
 }
 
 // Gemini (free tier, key from aistudio.google.com)
 async function askGemini(key) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM }] },
-      contents: history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
-      generationConfig: { responseMimeType: "application/json" }
-    })
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    contents: history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+    generationConfig: { responseMimeType: "application/json" }
   });
-  const data = await res.json();
-  const raw = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-  if (!raw) throw new Error(data.error?.message || "empty reply");
-  return raw;
+  let lastError = "no Gemini model answered";
+  for (const model of GEMINI_MODELS) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      body
+    });
+    const data = await res.json();
+    const raw = (data.candidates?.[0]?.content?.parts || [])
+      .filter(p => !p.thought).map(p => p.text || "").join("");
+    if (raw) return raw;
+    lastError = `Gemini (${model}, error ${res.status}): ${data.error?.message || "empty reply"}`;
+    log(lastError);
+    // a missing model (404) is worth trying the next one; a bad key or used-up quota is not
+    if (res.status !== 404) break;
+  }
+  throw new Error(lastError);
 }
 
 async function drive(moves) {
