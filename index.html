@@ -6,27 +6,51 @@
 <title>Robot Brain</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
-  #face { font-size: 64px; text-align: center; margin: 8px 0; }
-  input { font-size: 16px; padding: 10px; width: 100%; box-sizing: border-box; border-radius: 8px;
+  #face { font-size: 56px; text-align: center; margin: 4px 0; }
+  #status { text-align: center; font-size: 17px; min-height: 24px; margin-bottom: 10px; color: #9fb3c8; }
+  input { font-size: 16px; padding: 12px; width: 100%; box-sizing: border-box; border-radius: 10px;
           border: 1px solid #444; background: #222; color: #eee; }
-  button { font-size: 20px; padding: 14px; margin-top: 10px; width: 100%; border: 0; border-radius: 12px;
-           background: #2b6cdf; color: #fff; }
-  #log { white-space: pre-wrap; font-size: 15px; margin-top: 14px; max-height: 55vh; overflow: auto; }
+  button { font-size: 18px; padding: 14px; margin-top: 10px; width: 100%; border: 0; border-radius: 12px;
+           background: #2f3540; color: #fff; }
+  #talk { background: #2b6cdf; font-size: 24px; padding: 26px; }
+  #talk.on { background: #c0392b; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  .row input { flex: 1; }
+  .row button { width: auto; margin-top: 0; padding: 12px 18px; background: #2b6cdf; }
+  #keyinfo { font-size: 13px; color: #8a96a3; margin-top: 4px; }
+  #log { margin-top: 14px; font-size: 16px; line-height: 1.4; }
+  #log div { padding: 8px 10px; border-radius: 10px; margin-bottom: 6px; background: #1c2028; }
+  #log .you { background: #1d2b45; }
+  #log .bot { background: #1e3326; }
+  #log .err { background: #3d1d1d; color: #ffb3ad; }
+  #log .info { color: #8a96a3; background: none; padding: 2px 10px; font-size: 14px; }
 </style>
 </head>
 <body>
 <div id="face">( o_o )</div>
-<input id="key" type="password" placeholder="Paste your Claude or Gemini API key (stays on this phone)">
-<button id="connect">1. Connect Arduino</button>
-<button id="listen">2. Start listening</button>
+<div id="status">Paste your key, then tap the blue button and talk.</div>
+
+<input id="key" type="password" placeholder="Paste your Gemini or Claude API key">
+<div id="keyinfo"></div>
+
+<button id="talk">Tap to talk</button>
+
+<div class="row">
+  <input id="msg" placeholder="...or type to the robot">
+  <button id="send">Send</button>
+</div>
+
+<button id="handsfree">Hands-free ("Hey robot"): OFF</button>
+<button id="connect">Connect Arduino (optional for now)</button>
+
 <div id="log"></div>
 
 <script>
-// ---------------- Settings ----------------
-// Paste EITHER key: a Claude key (starts with "sk-ant-") or a free Gemini key (starts with "AQ." or "AIza").
-const CLAUDE_MODEL = "claude-haiku-5-5";                  // fast; "claude-sonnet-5-5" is smarter but slower
+// ================= Settings =================
+// Key that starts with "sk-ant-" = Claude. Any other key (e.g. "AQ." or "AIza") = Gemini.
+const CLAUDE_MODEL  = "claude-haiku-5-5";
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"];  // tried in order
-const WAKE  = /\b(hey|hi|ok|okay)[ ,]*robot\b/i;          // what wakes the robot up
+const WAKE = /\b(hey|hi|hello|ok|okay)[\s,]*(robot|robots|robert|roboto|rowboat)\b/i;
 const MOVE_CODE = { forward: "F", back: "B", left: "L", right: "R", stop: "S" };
 
 const SYSTEM = `You are the mind of a small, friendly two-wheeled robot car. People talk to you by voice and your reply is spoken aloud.
@@ -37,25 +61,251 @@ Timing guide: forward 1000 ms is a small step; left/right spin on the spot, abou
 Work out what the person means even if they say it loosely ("come here", "spin around", "do a little dance").
 You have a warm, playful personality and can talk about how you feel as a robot.`;
 
-// ---------------- Helpers ----------------
+// ================= Screen helpers =================
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const log = t => { $("log").textContent = t + "\n" + $("log").textContent; };
 const face = f => { $("face").textContent = f; };
+function status(text, isError) {
+  $("status").textContent = text;
+  $("status").style.color = isError ? "#ff7b72" : "#9fb3c8";
+}
+function chat(kind, text) {
+  const line = document.createElement("div");
+  line.className = kind;
+  line.textContent = ({ you: "You: ", bot: "Robot: ", err: "" , info: "" })[kind] + text;
+  $("log").prepend(line);
+}
 
+// ================= API key (saved on this phone only) =================
+function showKeyInfo() {
+  const k = $("key").value.trim();
+  $("keyinfo").textContent = !k ? "" : k.startsWith("sk-ant-")
+    ? "Using Claude (key starts sk-ant-)"
+    : `Using Gemini (key starts ${k.slice(0, 4)}…)`;
+}
 try { $("key").value = localStorage.getItem("claudeKey") || ""; } catch (e) {}
-$("key").oninput = () => { try { localStorage.setItem("claudeKey", $("key").value.trim()); } catch (e) {} };
+showKeyInfo();
+$("key").oninput = () => {
+  try { localStorage.setItem("claudeKey", $("key").value.trim()); } catch (e) {}
+  showKeyInfo();
+};
 
-let writeLine = async line => log("(Arduino not connected) would send " + line);
+// ================= Speaking =================
+let voiceUnlocked = false;
+function unlockVoice() {                    // Android only allows speech after a tap
+  if (voiceUnlocked || !window.speechSynthesis) return;
+  speechSynthesis.speak(new SpeechSynthesisUtterance(" "));
+  voiceUnlocked = true;
+}
+function speak(text) {
+  return new Promise(done => {
+    if (!text || !window.speechSynthesis) return done();
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-US";
+    const safety = setTimeout(done, 2000 + text.length * 90);   // some phones never report "finished"
+    u.onend = u.onerror = () => { clearTimeout(safety); done(); };
+    speechSynthesis.speak(u);
+  });
+}
 
-// ---------------- Arduino connection ----------------
+// ================= Listening =================
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function micHelp(code) {
+  return ({
+    "not-allowed": "Microphone is blocked. Tap the icon left of the web address > Permissions > Microphone > Allow, then reload the page.",
+    "service-not-allowed": "Microphone is blocked for speech. Allow the microphone for Chrome in phone Settings > Apps > Chrome > Permissions.",
+    "audio-capture": "No microphone found.",
+    "network": "Speech recognition needs internet. Check Wi-Fi or mobile data."
+  })[code] || "Microphone problem: " + code;
+}
+
+// Listens for one sentence and returns the words ("" if nothing was heard)
+function hearOnce() {
+  return new Promise((resolve, reject) => {
+    const rec = new Recognition();
+    rec.lang = "en-US";
+    rec.continuous = false;
+    rec.interimResults = false;
+    let words = "";
+    rec.onresult = e => { words = e.results[0][0].transcript.trim(); };
+    rec.onerror = e => (e.error === "no-speech" || e.error === "aborted") ? resolve("") : reject(new Error(micHelp(e.error)));
+    rec.onend = () => resolve(words);
+    try { rec.start(); } catch (e) { reject(e); }
+  });
+}
+
+let busy = false, handsFree = false;
+
+$("talk").onclick = async () => {
+  if (busy) return;
+  unlockVoice();
+  speechSynthesis.cancel();
+  if (!Recognition) return status("This browser can't listen. Open the page in Chrome, or type below.", true);
+  busy = true;
+  $("talk").classList.add("on");
+  $("talk").textContent = "Listening... speak now";
+  status("Listening...");
+  face("( O_O )");
+  let heard = "";
+  try {
+    heard = await hearOnce();
+    heard || status("I didn't hear anything. Tap, then speak straight away.");
+  } catch (e) {
+    status(e.message, true);
+    chat("err", e.message);
+  }
+  $("talk").classList.remove("on");
+  $("talk").textContent = "Tap to talk";
+  face("( o_o )");
+  busy = false;
+  heard && await think(heard.replace(WAKE, "").replace(/^[\s,.!]+/, "") || "hello");
+};
+
+$("send").onclick = () => {
+  const text = $("msg").value.trim();
+  $("msg").value = "";
+  unlockVoice();
+  text && think(text);
+};
+$("msg").onkeydown = e => e.key === "Enter" && $("send").onclick();
+
+$("handsfree").onclick = () => {
+  unlockVoice();
+  handsFree = !handsFree;
+  $("handsfree").textContent = `Hands-free ("Hey robot"): ${handsFree ? "ON" : "OFF"}`;
+  handsFree ? handsFreeLoop() : status("Tap the blue button and talk.");
+};
+
+async function handsFreeLoop() {
+  while (handsFree) {
+    if (busy) { await sleep(300); continue; }
+    status('Hands-free: say "Hey robot, ..."');
+    let heard = "";
+    try { heard = await hearOnce(); }
+    catch (e) { status(e.message, true); await sleep(2000); continue; }
+    const wake = heard.match(WAKE);
+    wake && await think(heard.slice(wake.index + wake[0].length).replace(/^[\s,.!]+/, "") || "hello");
+    heard && !wake && chat("info", `Heard "${heard}" (no "hey robot", ignored)`);
+  }
+}
+
+// ================= The AI brain =================
+const history = [];
+
+async function think(text) {
+  if (busy) return;
+  busy = true;
+  chat("you", text);
+  status("Thinking...");
+  face("( -_- ) ...");
+  try {
+    const key = $("key").value.trim();
+    if (!key) throw new Error("No API key. Paste your key in the box at the top.");
+    while (history.length > 10) history.splice(0, 2);       // keep the last few exchanges
+    history.push({ role: "user", content: text });
+    let raw;
+    try { raw = await (key.startsWith("sk-ant-") ? askClaude : askGemini)(key); }
+    catch (e) { history.pop(); throw e; }
+    history.push({ role: "assistant", content: raw });
+    const reply = readReply(raw);
+    chat("bot", reply.say + (reply.moves.length ? "   [moves: " + reply.moves.map(m => m.move).join(", ") + "]" : ""));
+    status("Speaking...");
+    face("( ^_^ )");
+    await Promise.all([speak(reply.say), drive(reply.moves)]);
+    status(handsFree ? 'Hands-free: say "Hey robot, ..."' : "Tap the blue button to talk again.");
+    face("( o_o )");
+  } catch (e) {
+    chat("err", "Error: " + e.message);
+    status("Error: " + e.message, true);
+    face("( x_x )");
+    await speak("Sorry. " + e.message.slice(0, 100));
+  }
+  busy = false;
+}
+
+// The AI should answer in JSON; if it doesn't, just say whatever it wrote
+function readReply(raw) {
+  try {
+    const r = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+    return { say: String(r.say || ""), moves: Array.isArray(r.moves) ? r.moves : [] };
+  } catch (e) {
+    return { say: raw.replace(/[{}"]/g, "").trim(), moves: [] };
+  }
+}
+
+// POST with a 25-second time limit, so the page never hangs silently
+async function post(url, headers, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const res = await fetch(url, { method: "POST", headers, body, signal: ctl.signal });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  } catch (e) {
+    throw new Error(e.name === "AbortError" ? "The AI took too long to answer. Check your internet." : "Couldn't reach the AI: " + e.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Claude (paid, key from platform.claude.com)
+async function askClaude(key) {
+  const { res, data } = await post("https://api.anthropic.com/v1/messages", {
+    "content-type": "application/json",
+    "x-api-key": key,
+    "anthropic-version": "2023-06-01",
+    "anthropic-dangerous-direct-browser-access": "true"
+  }, JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 300, system: SYSTEM, messages: history }));
+  const raw = data.content?.[0]?.text ?? "";
+  if (!raw) throw new Error(`Claude (error ${res.status}): ${data.error?.message || "empty reply"}`);
+  return raw;
+}
+
+// Gemini (free tier, key from aistudio.google.com)
+async function askGemini(key) {
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    contents: history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+    generationConfig: { responseMimeType: "application/json" }
+  });
+  let lastError = "no Gemini model answered";
+  for (const model of GEMINI_MODELS) {
+    const { res, data } = await post(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      { "content-type": "application/json", "x-goog-api-key": key }, body);
+    const raw = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
+    if (raw) return raw;
+    lastError = `Gemini (error ${res.status}): ${data.error?.message || "empty reply"}`;
+    chat("info", `${model}: ${lastError}`);
+    // wrong key (400/401/403) won't be fixed by another model; missing model or used-up quota might
+    if (![404, 429, 500, 503].includes(res.status)) break;
+  }
+  throw new Error(lastError);
+}
+
+// ================= Arduino (optional for now) =================
+let writeLine = async line => chat("info", `(Arduino not connected) would send ${line}`);
+
+async function drive(moves) {
+  for (const m of moves) {
+    const code = MOVE_CODE[m.move];
+    if (!code) continue;
+    const ms = Math.min(Math.max(Number(m.ms) || 1000, 100), 5000);
+    await writeLine(code + ms);
+    await sleep(ms + 100);
+  }
+}
+
 $("connect").onclick = async () => {
   try {
     const useUsb = /Android/i.test(navigator.userAgent) || !("serial" in navigator);
     writeLine = useUsb ? await connectUsb() : await connectSerial();
-    log("Arduino connected");
+    chat("info", "Arduino connected");
+    status("Arduino connected.");
   } catch (e) {
-    log("Connect failed: " + e.message);
+    chat("err", "Connect failed: " + e.message);
   }
 };
 
@@ -68,8 +318,9 @@ async function connectSerial() {
   return line => writer.write(new TextEncoder().encode(line + "\n"));
 }
 
-// Android phones: WebUSB (works with original Unos and CH340 clones)
+// Android phones: WebUSB (original Unos and CH340 clones)
 async function connectUsb() {
+  if (!navigator.usb) throw new Error("This browser has no USB support. Use Chrome.");
   const dev = await navigator.usb.requestDevice({ filters: [] });
   await dev.open();
   if (!dev.configuration) await dev.selectConfiguration(1);
@@ -80,11 +331,10 @@ async function connectUsb() {
   await dev.claimInterface(dataIf.interfaceNumber);
   await (isCh340 ? setupCh340(dev) : setupCdc(dev, ifaces));
   const epOut = dataIf.alternates[0].endpoints.find(e => e.direction === "out").endpointNumber;
-  await sleep(2000);                                     // the Uno restarts when the port opens
+  await sleep(2000);
   return line => dev.transferOut(epOut, new TextEncoder().encode(line + "\n"));
 }
 
-// Original Arduino Uno (ATmega16U2 chip): standard USB serial (CDC)
 async function setupCdc(dev, ifaces) {
   const ctrlIf = ifaces.find(i => i.alternates[0].interfaceClass === 0x02);
   const index = ctrlIf ? ctrlIf.interfaceNumber : 0;
@@ -94,7 +344,6 @@ async function setupCdc(dev, ifaces) {
   await dev.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x22, value: 1, index });
 }
 
-// Clone boards (CH340 chip): vendor setup sequence for 9600 baud, 8N1
 async function setupCh340(dev) {
   const out = (request, value, index) =>
     dev.controlTransferOut({ requestType: "vendor", recipient: "device", request, value, index });
@@ -110,126 +359,10 @@ async function setupCh340(dev) {
   await out(0xa1, 0x501f, 0xd90a);
   await out(0x9a, 0x1312, 0xb202);
   await out(0x9a, 0x0f2c, 0x0013);
-  await out(0xa4, 0xff9f, 0);                            // DTR + RTS on
+  await out(0xa4, 0xff9f, 0);
 }
 
-// ---------------- Voice in and out ----------------
-const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-const rec = new Recognition();
-rec.lang = "en-US";
-rec.continuous = true;
-rec.interimResults = false;
-let listening = false, busy = false;
-
-rec.onresult = e => {
-  const text = e.results[e.results.length - 1][0].transcript.trim();
-  log("Heard: " + text);
-  const wake = text.match(WAKE);
-  wake && !busy && think(text.slice(wake.index + wake[0].length).trim() || "hello");
-};
-rec.onend = () => listening && !busy && setTimeout(startListening, 250);   // keep listening
-rec.onerror = e => log("Mic: " + e.error);
-
-function startListening() {
-  listening = true;
-  face("( o_o )");
-  try { rec.start(); } catch (e) {}
-}
-
-function speak(text) {
-  return new Promise(done => {
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "en-US";
-    u.onend = u.onerror = done;
-    speechSynthesis.speak(u);
-  });
-}
-
-$("listen").onclick = async () => {
-  await speak("I'm awake. Say hey robot, then talk to me.");
-  startListening();
-};
-
-// ---------------- The AI brain (Claude) ----------------
-const history = [];
-
-async function think(text) {
-  busy = true;
-  rec.abort();                                           // don't hear ourselves while talking
-  face("( -_- ) ...");
-  try {
-    while (history.length > 10) history.splice(0, 2);    // keep the last few exchanges
-    history.push({ role: "user", content: text });
-    const key = $("key").value.trim();
-    if (!key) throw new Error("No API key. Paste your key in the box at the top.");
-    const brain = key.startsWith("sk-ant-") ? askClaude : askGemini;   // Claude keys start "sk-ant-", anything else is Gemini
-    const raw = await brain(key);
-    history.push({ role: "assistant", content: raw });
-    const reply = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
-    log("Robot: " + reply.say + "  " + JSON.stringify(reply.moves || []));
-    face("( ^_^ )");
-    await Promise.all([speak(reply.say), drive(reply.moves || [])]);
-  } catch (e) {
-    history.length % 2 && history.pop();                 // drop the unanswered question
-    log("Error: " + e.message);
-    await speak("Sorry, something went wrong. " + e.message.slice(0, 120));
-  }
-  busy = false;
-  startListening();
-}
-
-// Claude (paid API, key from platform.claude.com)
-async function askClaude(key) {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true"
-    },
-    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 300, system: SYSTEM, messages: history })
-  });
-  const data = await res.json();
-  const raw = data.content?.[0]?.text ?? "";
-  if (!raw) throw new Error(`Claude (error ${res.status}): ${data.error?.message || "empty reply"}`);
-  return raw;
-}
-
-// Gemini (free tier, key from aistudio.google.com)
-async function askGemini(key) {
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM }] },
-    contents: history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
-    generationConfig: { responseMimeType: "application/json" }
-  });
-  let lastError = "no Gemini model answered";
-  for (const model of GEMINI_MODELS) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": key },
-      body
-    });
-    const data = await res.json();
-    const raw = (data.candidates?.[0]?.content?.parts || [])
-      .filter(p => !p.thought).map(p => p.text || "").join("");
-    if (raw) return raw;
-    lastError = `Gemini (${model}, error ${res.status}): ${data.error?.message || "empty reply"}`;
-    log(lastError);
-    // a missing model (404) is worth trying the next one; a bad key or used-up quota is not
-    if (res.status !== 404) break;
-  }
-  throw new Error(lastError);
-}
-
-async function drive(moves) {
-  for (const m of moves) {
-    const ms = Math.min(Math.max(m.ms || 1000, 100), 5000);
-    await writeLine(MOVE_CODE[m.move] + ms);
-    await sleep(ms + 100);
-  }
-}
+Recognition || status("This browser can't listen. Use Chrome, or type below.", true);
 </script>
 </body>
 </html>
