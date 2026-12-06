@@ -17,6 +17,7 @@
   .row { display: flex; gap: 8px; margin-top: 10px; }
   .row input { flex: 1; }
   .row button { width: auto; margin-top: 0; padding: 12px 18px; background: #2b6cdf; }
+  #version { text-align: center; font-size: 12px; color: #5d6773; margin-bottom: 8px; }
   #keyinfo { font-size: 13px; color: #8a96a3; margin-top: 4px; }
   #log { margin-top: 14px; font-size: 16px; line-height: 1.4; }
   #log div { padding: 8px 10px; border-radius: 10px; margin-bottom: 6px; background: #1c2028; }
@@ -29,6 +30,7 @@
 <body>
 <div id="face">( o_o )</div>
 <div id="status">Paste your key, then tap the blue button and talk.</div>
+<div id="version">Robot Brain version 4</div>
 
 <input id="key" type="password" placeholder="Paste your Gemini or Claude API key">
 <div id="keyinfo"></div>
@@ -129,10 +131,12 @@ function hearOnce() {
     rec.continuous = false;
     rec.interimResults = false;
     let words = "";
+    // Some phones never report back: give up after 10 seconds so the page can't get stuck
+    const safety = setTimeout(() => { try { rec.abort(); } catch (e) {} resolve(words); }, 10000);
     rec.onresult = e => { words = e.results[0][0].transcript.trim(); };
-    rec.onerror = e => (e.error === "no-speech" || e.error === "aborted") ? resolve("") : reject(new Error(micHelp(e.error)));
-    rec.onend = () => resolve(words);
-    try { rec.start(); } catch (e) { reject(e); }
+    rec.onerror = e => { clearTimeout(safety); (e.error === "no-speech" || e.error === "aborted") ? resolve("") : reject(new Error(micHelp(e.error))); };
+    rec.onend = () => { clearTimeout(safety); resolve(words); };
+    try { rec.start(); } catch (e) { clearTimeout(safety); reject(e); }
   });
 }
 
@@ -195,7 +199,7 @@ async function handsFreeLoop() {
 const history = [];
 
 async function think(text) {
-  if (busy) return;
+  if (busy) return status("Wait a moment, the robot is still busy...", true);
   busy = true;
   chat("you", text);
   status("Thinking...");
@@ -363,6 +367,10 @@ async function setupCh340(dev) {
 }
 
 Recognition || status("This browser can't listen. Use Chrome, or type below.", true);
+
+// Show any unexpected problem on screen instead of failing silently
+window.onerror = (msg) => { status("Page error: " + msg, true); chat("err", "Page error: " + msg); busy = false; };
+window.onunhandledrejection = e => { const m = e.reason?.message || String(e.reason); status("Page error: " + m, true); chat("err", "Page error: " + m); busy = false; };
 </script>
 </body>
 </html>
