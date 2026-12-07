@@ -14,6 +14,8 @@
            background: #2f3540; color: #fff; }
   #talk { background: #2b6cdf; font-size: 24px; padding: 26px; }
   #talk.on { background: #c0392b; }
+  #handsfree.on { background: #1e7d46; }
+  #stop { background: #a8281c; font-weight: 600; }
   .row { display: flex; gap: 8px; margin-top: 10px; }
   .row input { flex: 1; }
   .row button { width: auto; margin-top: 0; padding: 12px 18px; background: #2b6cdf; }
@@ -30,7 +32,7 @@
 <body>
 <div id="face">( o_o )</div>
 <div id="status">Paste your key, then tap the blue button and talk.</div>
-<div id="version">Robot Brain version 7</div>
+<div id="version">Robot Brain version 8</div>
 
 <input id="key" type="password" placeholder="Paste your Gemini API key">
 <div id="keyinfo"></div>
@@ -42,8 +44,9 @@
   <button id="send">Send</button>
 </div>
 
-<button id="handsfree">Hands-free ("Hey robot"): OFF</button>
-<button id="connect">Connect Arduino (optional for now)</button>
+<button id="handsfree">Hands-free ("Hey project"): OFF</button>
+<button id="stop">STOP the car</button>
+<button id="connect">Connect Arduino</button>
 
 <div id="log"></div>
 
@@ -56,14 +59,17 @@ const GEMINI_MODELS = [
   { name: "gemini-flash-latest",      thinking: { thinkingLevel: "low" } },
   { name: "gemini-2.5-flash",         thinking: { thinkingBudget: 0 } }
 ];
-const WAKE = /\b(hey|hi|hello|ok|okay)[\s,]*(robot|robots|robert|roboto|rowboat)\b/i;
+// "Hey project" (plus spellings the phone sometimes hears instead)
+const WAKE = /\b(hey|hi|hay|ok|okay)[\s,]*(project|projects|prodject|projekt)\b/i;
 const MOVE_CODE = { forward: "F", back: "B", left: "L", right: "R", stop: "S" };
 
 const SYSTEM = `You are the mind of a small, friendly two-wheeled robot car. People talk to you by voice and your reply is spoken aloud.
 Reply ONLY with JSON, nothing else:
-{"say": "<one or two short spoken sentences>", "moves": [{"move": "forward|back|left|right|stop", "ms": <100-5000>}]}
+{"say": "<one or two short spoken sentences>", "moves": [{"move": "forward|back|left|right|stop", "ms": <100-60000>}]}
 "moves" is what the car should do, in order. Use [] when the person isn't asking you to move.
-Timing guide: forward 1000 ms is a small step; left/right spin on the spot, about 600 ms is a quarter turn.
+If the person says how long, use exactly that time: "forward five seconds" = {"move": "forward", "ms": 5000}.
+If they give no time: forward 1000 ms is a small step; left/right spin on the spot, about 600 ms is a quarter turn.
+"stop" means stop the wheels now. Your name is Project.
 Work out what the person means even if they say it loosely ("come here", "spin around", "do a little dance").
 You have a warm, playful personality and can talk about how you feel as a robot.`;
 
@@ -129,6 +135,7 @@ function micHelp(code) {
 function hearOnce() {
   return new Promise((resolve, reject) => {
     const rec = new Recognition();
+    currentRec = rec;
     rec.lang = "en-US";
     rec.continuous = false;
     rec.interimResults = false;
@@ -142,7 +149,7 @@ function hearOnce() {
   });
 }
 
-let busy = false, handsFree = false;
+let busy = false, handsFree = false, currentRec = null, wakeLock = null;
 
 $("talk").onclick = async () => {
   if (busy) return;
@@ -150,6 +157,7 @@ $("talk").onclick = async () => {
   speechSynthesis.cancel();
   if (!Recognition) return status("This browser can't listen. Open the page in Chrome, or type below.", true);
   busy = true;
+  if (currentRec) { try { currentRec.abort(); } catch (e) {} await sleep(300); }   // pause hands-free listening
   $("talk").classList.add("on");
   $("talk").textContent = "Listening... speak now";
   status("Listening...");
@@ -177,25 +185,51 @@ $("send").onclick = () => {
 };
 $("msg").onkeydown = e => e.key === "Enter" && $("send").onclick();
 
-$("handsfree").onclick = () => {
+$("handsfree").onclick = async () => {
   unlockVoice();
   handsFree = !handsFree;
-  $("handsfree").textContent = `Hands-free ("Hey robot"): ${handsFree ? "ON" : "OFF"}`;
-  handsFree ? handsFreeLoop() : status("Tap the blue button and talk.");
+  $("handsfree").textContent = `Hands-free ("Hey project"): ${handsFree ? "ON" : "OFF"}`;
+  $("handsfree").classList.toggle("on", handsFree);
+  if (handsFree) {
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}   // keep the screen on
+    handsFreeLoop();
+  } else {
+    try { wakeLock && wakeLock.release(); currentRec && currentRec.abort(); } catch (e) {}
+    status("Tap the blue button and talk.");
+  }
 };
 
+// Listens all the time; only acts on sentences that start with "Hey project"
 async function handsFreeLoop() {
   while (handsFree) {
     if (busy) { await sleep(300); continue; }
-    status('Hands-free: say "Hey robot, ..."');
+    status('Hands-free: say "Hey project, ..."');
     let heard = "";
     try { heard = await hearOnce(); }
     catch (e) { status(e.message, true); await sleep(2000); continue; }
+    if (!handsFree || busy) continue;
     const wake = heard.match(WAKE);
-    wake && await think(heard.slice(wake.index + wake[0].length).replace(/^[\s,.!]+/, "") || "hello");
-    heard && !wake && chat("info", `Heard "${heard}" (no "hey robot", ignored)`);
+    if (!wake) { heard && chat("info", `Heard "${heard}" (no "hey project", ignored)`); continue; }
+    let command = heard.slice(wake.index + wake[0].length).replace(/^[\s,.!?]+/, "");
+    if (!command) {                       // just "Hey project" -> ask what they want, then listen once
+      busy = true;
+      status("Yes? Listening...");
+      await speak("Yes?");
+      try { command = await hearOnce(); } catch (e) { status(e.message, true); }
+      busy = false;
+      command = command.replace(WAKE, "").replace(/^[\s,.!?]+/, "");
+    }
+    command && await think(command);
   }
 }
+
+// Big red button: stops the wheels at once, whatever is going on
+$("stop").onclick = () => {
+  driveRun++;
+  writeLine("S");
+  chat("info", "STOP pressed");
+  status("Stopped.");
+};
 
 // ================= The AI brain =================
 const history = [];
@@ -226,8 +260,9 @@ async function think(text) {
     chat("bot", reply.say + (reply.moves.length ? "   [moves: " + reply.moves.map(m => m.move).join(", ") + "]" : ""));
     status("Speaking...");
     face("( ^_^ )");
-    await Promise.all([speak(reply.say), drive(reply.moves)]);
-    status(handsFree ? 'Hands-free: say "Hey robot, ..."' : "Tap the blue button to talk again.");
+    reply.moves.length && drive(reply.moves).catch(e => chat("err", "Drive error: " + e.message));
+    await speak(reply.say);
+    status(handsFree ? 'Hands-free: say "Hey project, ..."' : "Tap the blue button to talk again.");
     face("( o_o )");
   } catch (e) {
     chat("err", "Error: " + e.message);
@@ -298,13 +333,26 @@ async function askGemini(key) {
 // ================= Arduino (optional for now) =================
 let writeLine = async line => chat("info", `(Arduino not connected) would send ${line}`);
 
+// The Arduino stops by itself after at most 5 s per command (safety if the phone disconnects).
+// Longer moves are sent as a chain of commands, each one arriving before the last runs out,
+// so the car keeps moving smoothly for the full time.
+let driveRun = 0;                                   // a new move or STOP cancels the one running
+const MAX_MOVE_MS = 60000;
+
 async function drive(moves) {
+  const run = ++driveRun;
   for (const m of moves) {
     const code = MOVE_CODE[m.move];
     if (!code) continue;
-    const ms = Math.min(Math.max(Number(m.ms) || 1000, 100), 5000);
-    await writeLine(code + ms);
-    await sleep(ms + 100);
+    let left = Math.min(Math.max(Number(m.ms) || 1000, 100), MAX_MOVE_MS);
+    chat("info", `driving: ${m.move} for ${(left / 1000).toFixed(1)} s`);
+    while (left > 0) {
+      if (run !== driveRun) return;                 // cancelled
+      const piece = left > 5000 ? 4500 : left;      // send 5 s, top it up after 4.5 s
+      await writeLine(code + (left > 5000 ? 5000 : left));
+      await sleep(piece);
+      left -= piece;
+    }
   }
 }
 
@@ -314,6 +362,7 @@ $("connect").onclick = async () => {
     writeLine = useUsb ? await connectUsb() : await connectSerial();
     chat("info", "Arduino connected");
     status("Arduino connected.");
+    $("connect").textContent = "Arduino connected";
   } catch (e) {
     chat("err", "Connect failed: " + e.message);
   }
